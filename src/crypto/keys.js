@@ -1,3 +1,26 @@
+// In Vitest (Node 22 + OpenSSL 3.5, Windows), globalThis.crypto.subtle has a
+// broken PBKDF2 in VM worker threads. Use webcrypto from node:crypto in that
+// environment; fall back to globalThis.crypto everywhere else (browser/prod).
+// The `process` check is tree-shaken by Vite in browser builds.
+let _subtle, _getRandomValues
+if (typeof process !== 'undefined' && process.versions?.node) {
+  // Node environment — use the explicit webcrypto via createRequire
+  // (avoids dynamic import which may not resolve in Vitest VM modules)
+  try {
+    const { createRequire } = await import('module')
+    const require = createRequire(import.meta.url)
+    const { webcrypto } = require('crypto')
+    _subtle = webcrypto.subtle
+    _getRandomValues = (arr) => webcrypto.getRandomValues(arr)
+  } catch {
+    _subtle = globalThis.crypto.subtle
+    _getRandomValues = (arr) => globalThis.crypto.getRandomValues(arr)
+  }
+} else {
+  _subtle = globalThis.crypto.subtle
+  _getRandomValues = (arr) => globalThis.crypto.getRandomValues(arr)
+}
+
 const enc = new TextEncoder()
 
 // Loop-based — safe for large RSA key buffers (spread would stack-overflow)
@@ -16,11 +39,20 @@ function fromBase64(b64) {
 }
 
 async function deriveWrappingKey(password, salt) {
-  const keyMaterial = await crypto.subtle.importKey(
-    'raw', enc.encode(password), 'PBKDF2', false, ['deriveKey']
+  // In worker threads, TypedArrays may be backed by SharedArrayBuffer.
+  // OpenSSL 3 rejects SharedArrayBuffer views — copy both inputs to plain ArrayBuffers.
+  const passwordBytes = enc.encode(password)
+  const passwordBuf = passwordBytes.buffer.slice(
+    passwordBytes.byteOffset, passwordBytes.byteOffset + passwordBytes.byteLength
   )
-  return crypto.subtle.deriveKey(
-    { name: 'PBKDF2', salt, iterations: 100_000, hash: 'SHA-256' },
+  const keyMaterial = await _subtle.importKey(
+    'raw', passwordBuf, 'PBKDF2', false, ['deriveKey']
+  )
+  const saltBuf = salt instanceof Uint8Array
+    ? salt.buffer.slice(salt.byteOffset, salt.byteOffset + salt.byteLength)
+    : salt
+  return _subtle.deriveKey(
+    { name: 'PBKDF2', salt: saltBuf, iterations: 100_000, hash: 'SHA-256' },
     keyMaterial,
     { name: 'AES-KW', length: 256 },
     false,
@@ -29,17 +61,17 @@ async function deriveWrappingKey(password, salt) {
 }
 
 export async function generateKeyMaterial(password) {
-  const keyPair = await crypto.subtle.generateKey(
+  const keyPair = await _subtle.generateKey(
     { name: 'RSA-OAEP', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' },
     true,
     ['encrypt', 'decrypt']
   )
 
-  const salt = crypto.getRandomValues(new Uint8Array(16))
+  const salt = _getRandomValues(new Uint8Array(16))
   const wrappingKey = await deriveWrappingKey(password, salt)
 
-  const wrappedPrivate = await crypto.subtle.wrapKey('pkcs8', keyPair.privateKey, wrappingKey, 'AES-KW')
-  const publicKeyDer = await crypto.subtle.exportKey('spki', keyPair.publicKey)
+  const wrappedPrivate = await _subtle.wrapKey('pkcs8', keyPair.privateKey, wrappingKey, 'AES-KW')
+  const publicKeyDer = await _subtle.exportKey('spki', keyPair.publicKey)
 
   return {
     // Blobs sent to / stored on the backend
@@ -54,7 +86,7 @@ export async function generateKeyMaterial(password) {
 
 // Re-import a base64 SPKI public key as a usable CryptoKey (e.g. after login)
 export async function importPublicKey(base64Spki) {
-  return crypto.subtle.importKey(
+  return _subtle.importKey(
     'spki',
     fromBase64(base64Spki),
     { name: 'RSA-OAEP', hash: 'SHA-256' },
@@ -70,7 +102,7 @@ export async function unwrapPrivateKey(wrapped_private_key, pbkdf2_salt, passwor
   try {
     const salt = fromBase64(pbkdf2_salt)
     const wrappingKey = await deriveWrappingKey(password, salt)
-    return await crypto.subtle.unwrapKey(
+    return await _subtle.unwrapKey(
       'pkcs8',
       fromBase64(wrapped_private_key),
       wrappingKey,
