@@ -38,16 +38,18 @@ WhisperBox uses a hybrid encryption scheme — you must implement this on the cl
 
 1. Generate an **RSA-OAEP 2048-bit keypair** on the client
 2. Generate a random **128-bit PBKDF2 salt**
-3. Derive a wrapping key from the user's password using PBKDF2 → AES-KW
-4. Wrap (encrypt) the RSA private key with AES-KW
-5. Export the RSA public key as base64
-6. Send everything to `POST /auth/register` — the server stores the blobs verbatim
+3. Derive a wrapping key from the user's password using PBKDF2 → AES-GCM
+4. Wrap (encrypt) the RSA private key with AES-GCM (using a random 96-bit IV)
+5. Prepend the 12-byte IV to the wrapped key blob and export as base64
+6. Export the RSA public key as base64
+7. Send everything to `POST /auth/register` — the server stores the blobs verbatim
 
 ### Restoring session (on login)
 
 1. Call `POST /auth/login` → get back `wrapped_private_key` and `pbkdf2_salt`
-2. Re-derive the AES-KW wrapping key from the user's password + salt
-3. Unwrap the private key into memory — never store it in plaintext
+2. Re-derive the AES-GCM wrapping key from the user's password + salt
+3. Extract the 12-byte IV from the start of the `wrapped_private_key` blob
+4. Unwrap the private key into memory — never store it in plaintext
 
 ### Sending a message
 
@@ -75,6 +77,7 @@ WhisperBox uses a hybrid encryption scheme — you must implement this on the cl
 Check if the server is running. No auth required.
 
 **Response**
+
 ```json
 { "status": "ok", "environment": "production" }
 ```
@@ -88,6 +91,7 @@ Check if the server is running. No auth required.
 Create a new account. Returns tokens and the full user profile.
 
 **Request body**
+
 ```json
 {
   "username": "alice_92",
@@ -103,6 +107,7 @@ Create a new account. Returns tokens and the full user profile.
 - `password` — 8–128 chars
 
 **Response `201`**
+
 ```json
 {
   "access_token": "eyJ...",
@@ -128,6 +133,7 @@ Create a new account. Returns tokens and the full user profile.
 #### `POST /auth/login`
 
 **Request body**
+
 ```json
 { "username": "alice_92", "password": "s3cur3P@ssword!" }
 ```
@@ -153,11 +159,13 @@ Returns the current user's profile including key material. Call this after login
 Get a new access token without logging in again.
 
 **Request body**
+
 ```json
 { "refresh_token": "eyJ..." }
 ```
 
 **Response `200`**
+
 ```json
 {
   "access_token": "eyJ...",
@@ -177,11 +185,13 @@ Revoke the refresh token. The access token expires naturally after 15 minutes.
 **Headers:** `Authorization: Bearer <token>`
 
 **Request body**
+
 ```json
 { "refresh_token": "eyJ..." }
 ```
 
 **Response `200`**
+
 ```json
 { "detail": "Logged out successfully" }
 ```
@@ -197,10 +207,9 @@ Search for users by username or display name (case-insensitive). Returns up to 2
 **Headers:** `Authorization: Bearer <token>`
 
 **Response `200`**
+
 ```json
-[
-  { "id": "uuid", "username": "bob_99", "display_name": "Bob" }
-]
+[{ "id": "uuid", "username": "bob_99", "display_name": "Bob" }]
 ```
 
 ---
@@ -212,6 +221,7 @@ Fetch a user's RSA-OAEP public key. Call this before encrypting a message for th
 **Headers:** `Authorization: Bearer <token>`
 
 **Response `200`**
+
 ```json
 { "public_key": "<base64 RSA-OAEP public key>" }
 ```
@@ -229,6 +239,7 @@ List all conversations, sorted by most recent message first.
 **Headers:** `Authorization: Bearer <token>`
 
 **Response `200`**
+
 ```json
 [
   {
@@ -250,12 +261,13 @@ Get paginated message history with a specific user. Messages are returned **newe
 
 **Query params**
 
-| Param | Type | Default | Description |
-|---|---|---|---|
-| `limit` | int | `50` | Max messages per page (1–100) |
-| `before` | ISO-8601 string | — | Cursor for pagination — returns messages older than this timestamp |
+| Param    | Type            | Default | Description                                                        |
+| -------- | --------------- | ------- | ------------------------------------------------------------------ |
+| `limit`  | int             | `50`    | Max messages per page (1–100)                                      |
+| `before` | ISO-8601 string | —       | Cursor for pagination — returns messages older than this timestamp |
 
 **Response `200`**
+
 ```json
 [
   {
@@ -275,6 +287,7 @@ Get paginated message history with a specific user. Messages are returned **newe
 ```
 
 **Pagination example**
+
 ```
 GET /conversations/{userId}/messages?limit=20
 → get the 20 newest messages
@@ -292,6 +305,7 @@ Use this when a WebSocket connection is not available. The message is stored and
 **Headers:** `Authorization: Bearer <token>`
 
 **Request body**
+
 ```json
 {
   "to": "<recipient UUID>",
@@ -353,7 +367,12 @@ On connect, any undelivered messages are flushed to you immediately before the c
   "id": "uuid",
   "from_user_id": "uuid",
   "to_user_id": "uuid",
-  "payload": { "ciphertext": "...", "iv": "...", "encryptedKey": "...", "encryptedKeyForSelf": "..." },
+  "payload": {
+    "ciphertext": "...",
+    "iv": "...",
+    "encryptedKey": "...",
+    "encryptedKeyForSelf": "..."
+  },
   "created_at": "2026-01-01T12:00:00Z"
 }
 ```
@@ -392,17 +411,17 @@ On connect, any undelivered messages are flushed to you immediately before the c
 
 ## Quick Reference
 
-| Method | Path | Token required | Description |
-|---|---|---|---|
-| GET | `/health` | No | Server health |
-| POST | `/auth/register` | No | Create account |
-| POST | `/auth/login` | No | Log in |
-| GET | `/auth/me` | Yes | Current user profile |
-| POST | `/auth/refresh` | No | Refresh access token |
-| POST | `/auth/logout` | Yes | Revoke refresh token |
-| GET | `/users/search?q=` | Yes | Search users |
-| GET | `/users/{id}/public-key` | Yes | Get user's RSA public key |
-| GET | `/conversations` | Yes | List conversations |
-| GET | `/conversations/{id}/messages` | Yes | Message history (paginated) |
-| POST | `/messages` | Yes | Send message (offline fallback) |
-| WS | `/ws?token=` | Yes | Real-time messaging |
+| Method | Path                           | Token required | Description                     |
+| ------ | ------------------------------ | -------------- | ------------------------------- |
+| GET    | `/health`                      | No             | Server health                   |
+| POST   | `/auth/register`               | No             | Create account                  |
+| POST   | `/auth/login`                  | No             | Log in                          |
+| GET    | `/auth/me`                     | Yes            | Current user profile            |
+| POST   | `/auth/refresh`                | No             | Refresh access token            |
+| POST   | `/auth/logout`                 | Yes            | Revoke refresh token            |
+| GET    | `/users/search?q=`             | Yes            | Search users                    |
+| GET    | `/users/{id}/public-key`       | Yes            | Get user's RSA public key       |
+| GET    | `/conversations`               | Yes            | List conversations              |
+| GET    | `/conversations/{id}/messages` | Yes            | Message history (paginated)     |
+| POST   | `/messages`                    | Yes            | Send message (offline fallback) |
+| WS     | `/ws?token=`                   | Yes            | Real-time messaging             |

@@ -54,7 +54,7 @@ async function deriveWrappingKey(password, salt) {
   return _subtle.deriveKey(
     { name: 'PBKDF2', salt: saltBuf, iterations: 100_000, hash: 'SHA-256' },
     keyMaterial,
-    { name: 'AES-KW', length: 256 },
+    { name: 'AES-GCM', length: 256 },
     false,
     ['wrapKey', 'unwrapKey']
   )
@@ -70,13 +70,19 @@ export async function generateKeyMaterial(password) {
   const salt = _getRandomValues(new Uint8Array(16))
   const wrappingKey = await deriveWrappingKey(password, salt)
 
-  const wrappedPrivate = await _subtle.wrapKey('pkcs8', keyPair.privateKey, wrappingKey, 'AES-KW')
+  const iv = _getRandomValues(new Uint8Array(12))
+  const wrappedPrivate = await _subtle.wrapKey('pkcs8', keyPair.privateKey, wrappingKey, { name: 'AES-GCM', iv })
+
+  const combined = new Uint8Array(iv.length + wrappedPrivate.byteLength)
+  combined.set(iv)
+  combined.set(new Uint8Array(wrappedPrivate), iv.length)
+
   const publicKeyDer = await _subtle.exportKey('spki', keyPair.publicKey)
 
   return {
     // Blobs sent to / stored on the backend
     public_key: toBase64(publicKeyDer),
-    wrapped_private_key: toBase64(wrappedPrivate),
+    wrapped_private_key: toBase64(combined),
     pbkdf2_salt: toBase64(salt),
     // Live CryptoKey objects kept in memory only
     publicKeyCryptoKey: keyPair.publicKey,
@@ -101,12 +107,16 @@ export async function unwrapPrivateKey(wrapped_private_key, pbkdf2_salt, passwor
   }
   try {
     const salt = fromBase64(pbkdf2_salt)
+    const combined = fromBase64(wrapped_private_key)
+    const iv = combined.slice(0, 12)
+    const data = combined.slice(12)
+
     const wrappingKey = await deriveWrappingKey(password, salt)
     return await _subtle.unwrapKey(
       'pkcs8',
-      fromBase64(wrapped_private_key),
+      data,
       wrappingKey,
-      'AES-KW',
+      { name: 'AES-GCM', iv },
       { name: 'RSA-OAEP', hash: 'SHA-256' },
       false,
       ['decrypt']
